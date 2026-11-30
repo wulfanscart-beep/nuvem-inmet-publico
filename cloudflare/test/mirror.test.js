@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { packPartition } from "../src/collect.js";
 import { fields } from "../src/fields.js";
+import { bdmepKey, packedKey } from "../src/packed.js";
 import { handleRequest } from "../src/http.js";
 import { collectMirror } from "../src/mirror.js";
 
@@ -33,13 +35,13 @@ function catalog(tag = '"catalogue"') {
   }, { headers: { ETag: tag } });
 }
 
-function stationFile(code) {
+function stationFile(code, focusHours = [23]) {
   const columns = fields.map(field => field.source);
   const values = columns.map(name => ({ TEM_INS: "16,40", VEN_VEL: "0", VEN_RAJ: "8,70" })[name] ?? "null");
   return new Response([
     "Codigo Estacao: " + code,
     ["Data Medicao", "Hora Medicao", ...columns].join(";"),
-    [yesterday, "2300", ...values].join(";"),
+    ...focusHours.map(hour => [yesterday, String(hour).padStart(2, "0") + "00", ...values].join(";")),
     [today, "1200", ...values].join(";"),
     [today, "1300", ...columns.map(() => "null")].join(";"),
   ].join("\n"));
@@ -67,7 +69,7 @@ test("indexa o país pelo catálogo e completa a série horária pelo CSV da mes
 test("atualiza o catálogo antigo e indexa B e F mantendo o cursor da rotação", async () => {
   const { kv, read } = setup();
   const key = "collect/mirror/v1/progress";
-  await kv.put(key, JSON.stringify({ codes: ["A807", "A843"], cursor: "A807", etag: '"catalogue"' }));
+  await kv.put(key, JSON.stringify({ catalogVersion: 2, codes: ["A807", "A843"], cursor: "A807", etag: '"catalogue"' }));
   const sample = ["B806", "F501"];
   const first = await collectMirror({ ...params, sample }, kv, step, async (url, options) => {
     const file = new URL(url).searchParams.get("path");
@@ -140,4 +142,60 @@ test("HTTP 403 pausa a origem e a rotação volta pelo próximo arquivo", async 
   assert.deepEqual(files, ["A807", "A843", "B806", "F501", "A807"]);
   const rows = await (await read("B806", yesterday)).json();
   assert.equal(rows[23].wind_gust_m_s, "8.70");
+});
+
+test("acompanha todo o cadastro, dá vez a CSVs sem série recente e aproveita cobertura oficial", async () => {
+  const { kv } = setup();
+  const active = Array.from({ length: 30 }, (_, index) => "A" + String(index + 1).padStart(3, "0"));
+  const quiet = ["B806", "F501", "F502"];
+  const registryOnly = "Z999";
+  const partner = "S721";
+  const codes = [...active, ...quiet, registryOnly, partner];
+  const stations = codes.map(code => ({
+    code, entity: code === partner ? "PARCEIRO" : "INMET", type: "automaticas",
+    csv_url: code === registryOnly ? null : "csv/automaticas/" + code + ".csv",
+    periods: { "7d": { observations: active.includes(code) ? 24 : 0 } },
+  }));
+  const allHours = Array.from({ length: 24 }, (_, index) => index);
+  const completeRows = code => allHours.map(hour => [code, hour, ...fields.map(() => "1")]);
+  const incomplete = completeRows("A002");
+  incomplete[0][2] = null;
+  await kv.put(packedKey(yesterday), await packPartition(yesterday, incomplete));
+  await kv.put(bdmepKey(yesterday), await packPartition(yesterday,
+    [...completeRows("A001"), ...completeRows("A002")]));
+  const visited = [];
+  const origin = async (url, options) => {
+    const file = new URL(url).searchParams.get("path");
+    if (file === "catalogo.json") return options.headers["If-None-Match"]
+      ? new Response(null, { status: 304 })
+      : Response.json({ schema: "agencia-sertao/estacoes-inmet@1", generated_at: today + "T12:41:00Z",
+        count: stations.length, stations }, { headers: { ETag: '"ampla"' } });
+    const code = file.split("/").at(-1).slice(0, -4);
+    visited.push(code);
+    if (code === "A002") return new Response(null, { status: 404 });
+    return stationFile(code, quiet.includes(code) ? [] : allHours);
+  };
+
+  const first = await collectMirror(params, kv, step, origin);
+  assert.equal(first.catalogStations, active.length + quiet.length);
+  assert.equal(first.queue.officialCovered, 1);
+  assert.ok(first.queue.withoutCsv.includes(registryOnly));
+  assert.ok(!first.queue.withoutCsv.includes(partner));
+  assert.equal(first.queue.csvRecent, active.length);
+  assert.equal(first.queue.planned, 24);
+  assert.deepEqual(visited, [...active.slice(1, 23), ...quiet.slice(0, 2)]);
+  assert.deepEqual(first.errors, [{ station: "A002", error: "HTTP 404" }]);
+  const state = await kv.get("collect/mirror/v1/progress", "json");
+  assert.equal(state.tasks.A002.retryAt, Date.parse("2026-11-28T13:00:00Z"));
+  assert.equal(state.tasks.A003.hours, 24);
+  assert.equal(state.tasks.A003.hoursByField[fields.findIndex(field => field.source === "VEN_VEL")], 24);
+  assert.equal(state.tasks.A003.hoursByField[fields.findIndex(field => field.source === "PRE_INS")], 0);
+  assert.equal(state.tasks.B806.hours, 0);
+
+  visited.length = 0;
+  const second = await collectMirror({ slot: today + "T18" }, kv, step, origin);
+  assert.equal(second.queue.settled, 21);
+  assert.equal(second.queue.deferred, 3);
+  assert.equal(second.queue.officialCovered, 1);
+  assert.deepEqual(visited, [...active.slice(23), "F502"]);
 });

@@ -1,13 +1,15 @@
 import { readStationArchiveCsv } from "./bdmep-archive.js";
 import { packPartition, partitions } from "./collect.js";
 import { normalizeInmetInputs } from "./inmet.js";
+import { planStationFiles, recordStationAttempt } from "./mirror-queue.js";
+import { getStationCatalog } from "./station-catalog.js";
 import { checkPackedDay, compressedStations, joinStations, mirrorKey, readPackedStation } from "./packed.js";
 import { fetchWithOriginPause } from "./wis2.js";
 
 const endpoint = "https://agenciasertao.com/tempo/stations-api.php";
 const progressKey = "collect/mirror/v1/progress";
 const stationCode = /^[A-Z]\d{3}$/;
-const catalogVersion = 2;
+const catalogVersion = 3;
 const csvBudget = 24;
 const rollingDays = 8;
 const dayMs = 86_400_000;
@@ -68,9 +70,10 @@ async function openFile(fetcher, path, accept, etag) {
 
 async function catalog(fetcher, prior, days) {
   const response = await openFile(fetcher, "catalogo.json", "application/json", prior?.etag);
-  if (response.status === 304 && prior?.codes?.length) {
+  if (response.status === 304 && prior?.catalogued?.length) {
     await response.body?.cancel();
-    return { codes: prior.codes, etag: prior.etag, observedAt: prior.observedAt, rows: [] };
+    return { codes: prior.codes, recent: prior.recent, catalogued: prior.catalogued,
+      partnerCodes: prior.partnerCodes, etag: prior.etag, observedAt: prior.observedAt, rows: [] };
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
@@ -82,15 +85,24 @@ async function catalog(fetcher, prior, days) {
       || payload.stations.length > 1_500) {
     throw new Error("Catálogo da Agência Sertão fora do formato esperado.");
   }
-  const codes = new Set();
+  const codes = [];
+  const recent = [];
+  const catalogued = new Set();
+  const partnerCodes = new Set();
   const rows = [];
   for (const station of payload.stations) {
     const { code, type, entity, current, updated_at: updated } = station;
-    if (!stationCode.test(code) || type !== "automaticas" || entity !== "INMET"
-        || station.csv_url !== "csv/automaticas/" + code + ".csv"
-        || !(station.periods?.["7d"]?.observations > 0)) continue;
-    if (codes.has(code)) throw new Error("Estação duplicada no catálogo da Agência Sertão.");
-    codes.add(code);
+    if (!stationCode.test(code) || type !== "automaticas") continue;
+    if (entity !== "INMET") {
+      if (typeof entity === "string" && entity.trim()) partnerCodes.add(code);
+      continue;
+    }
+    if (catalogued.has(code)) throw new Error("Estação duplicada no catálogo da Agência Sertão.");
+    catalogued.add(code);
+    if (station.csv_url === "csv/automaticas/" + code + ".csv") {
+      codes.push(code);
+      if (station.periods?.["7d"]?.observations > 0) recent.push(code);
+    }
     const time = typeof updated === "string" && /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):00$/.exec(updated);
     if (!time || !days.has(time[1]) || !current
         || Date.parse(updated + "Z") > Date.parse(payload.generated_at)) continue;
@@ -105,9 +117,9 @@ async function catalog(fetcher, prior, days) {
     const [row] = normalizeInmetInputs([input], day, { extended: true });
     if (row.slice(2).some(value => value !== null)) rows.push([day, row]);
   }
-  if (!codes.size) throw new Error("O catálogo não apresentou estações automáticas com série do INMET.");
-  return { codes: [...codes].sort(), etag: response.headers.get("ETag")?.slice(0, 256) ?? null,
-    observedAt: payload.generated_at, rows };
+  if (!catalogued.size) throw new Error("O catálogo não apresentou estações automáticas do INMET.");
+  return { codes: codes.sort(), recent, catalogued: [...catalogued], partnerCodes: [...partnerCodes],
+    etag: response.headers.get("ETag")?.slice(0, 256) ?? null, observedAt: payload.generated_at, rows };
 }
 
 function addRow(byDay, day, row, snapshot = false) {
@@ -162,26 +174,40 @@ async function storeDay(kv, step, day, readings) {
 
 export async function collectMirror(params, kv, step, fetcher = fetch) {
   const days = dateWindow(params.slot);
+  const focusDay = [...days][1];
+  const now = Date.parse(params.slot + ":00:00Z");
   const request = fetchWithOriginPause(kv, fetcher);
   const prior = await step.do("ler ponto de retomada do espelho", () => kv.get(progressKey, "json"));
-  // A cached list from the first version contains only A-prefixed stations.
+  // Older lists omit stations without recent observations.
   const cached = prior?.catalogVersion === catalogVersion ? prior : null;
   const snapshot = await step.do("receber catálogo da Agência Sertão", oneAttempt, () => catalog(request, cached, days));
   const byDay = new Map();
   for (const [day, row] of snapshot.rows) addRow(byDay, day, row, true);
 
   const known = snapshot.codes;
-  let start = known.findIndex(code => code > (prior?.cursor ?? ""));
-  if (start === -1) start = 0;
-  let codes = [...known.slice(start), ...known.slice(0, start)].slice(0, csvBudget);
+  const listed = new Set(known);
+  const tasks = Object.fromEntries(Object.entries(prior?.tasks ?? {}).filter(([code]) => listed.has(code)));
+  let cursor = prior?.cursor ?? "";
+  let queue;
+  let codes;
   if (params.sample !== undefined) {
     if (!Array.isArray(params.sample) || !params.sample.length || params.sample.length > csvBudget
-        || new Set(params.sample).size !== params.sample.length || !params.sample.every(code => known.includes(code))) {
+        || new Set(params.sample).size !== params.sample.length || !params.sample.every(code => listed.has(code))) {
       throw new Error("A amostra precisa conter estações do catálogo com CSV, sem repetição.");
     }
     codes = params.sample;
+  } else {
+    const national = await step.do("ler cadastro nacional para fila", () => getStationCatalog(kv, { refresh: false }));
+    const partners = new Set(snapshot.partnerCodes);
+    const roster = new Set([...national.stations.filter(code => !partners.has(code)), ...snapshot.catalogued]);
+    const plan = await planStationFiles(snapshot, tasks, cursor, focusDay, now, csvBudget, kv, step);
+    codes = plan.codes;
+    queue = { day: focusDay, totalStations: roster.size, nationalCatalog: national.source,
+      csvAvailable: known.length, csvRecent: snapshot.recent.length,
+      withoutCsv: [...roster].filter(code => !listed.has(code)).sort(),
+      officialCovered: plan.officialCovered, settled: plan.settled, deferred: plan.deferred,
+      pendingAtStart: plan.pending, planned: codes.length };
   }
-  let cursor = prior?.cursor ?? "";
   let stationFiles = 0;
   const errors = [];
   for (const [index, code] of codes.entries()) {
@@ -198,27 +224,28 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
         return { error: error.message, pause: /em pausa por HTTP/.test(error.message) };
       }
     });
+    if (!params.sample && (!file.pause || file.status === 403)) {
+      tasks[code] = recordStationAttempt(tasks[code], file, focusDay, now);
+      cursor = code;
+    }
     if (file.error) {
       errors.push({ station: code, error: file.error });
-      if (file.pause) {
-        // Stop for the origin's cooldown and resume at the next file after a refusal.
-        if (!params.sample && file.status === 403) cursor = code;
-        break;
-      }
+      if (file.pause) break;
     } else {
       stationFiles++;
       for (const [day, rows] of file.days) for (const row of rows) addRow(byDay, day, row);
     }
-    if (!params.sample) cursor = code;
   }
   const stored = [];
   for (const [day, rows] of byDay) stored.push(await storeDay(kv, step, day, rows));
   await step.do("guardar ponto de retomada do espelho", () => kv.put(progressKey, JSON.stringify({
-    catalogVersion, codes: snapshot.codes, etag: snapshot.etag, observedAt: snapshot.observedAt, cursor,
+    catalogVersion, codes: snapshot.codes, recent: snapshot.recent, catalogued: snapshot.catalogued,
+    partnerCodes: snapshot.partnerCodes, etag: snapshot.etag, observedAt: snapshot.observedAt, cursor, tasks,
   })));
   if (errors.length && !stored.length && !stationFiles) {
     throw new Error("Falha na rodada da Agência Sertão: " + errors[0].error);
   }
   return { status: errors.length ? "partial" : "indexed", observedAt: snapshot.observedAt,
-    catalogStations: known.length, snapshotHours: snapshot.rows.length, stationFiles, stored, errors };
+    catalogStations: known.length, snapshotHours: snapshot.rows.length, stationFiles, stored, errors,
+    ...(queue && { queue }) };
 }

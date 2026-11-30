@@ -103,7 +103,7 @@ function retryDelaySeconds(value, now) {
   return Number.isFinite(seconds) ? Math.max(3_600, Math.ceil(seconds)) : 3_600;
 }
 
-export async function getStationCatalog(kv, { fetcher = fetch, now = Date.now() } = {}) {
+export async function getStationCatalog(kv, { fetcher = fetch, now = Date.now(), refresh = true } = {}) {
   const saved = await kv.get(latestKey, "json");
   const cache = Number.isSafeInteger(saved?.at) && saved.at > 0 && saved.at <= now
     && !groupError(saved.regions, seed) ? saved : null;
@@ -112,7 +112,7 @@ export async function getStationCatalog(kv, { fetcher = fetch, now = Date.now() 
   const fallback = () => cache
     ? catalog(cache.regions, "bdmep-stale", false)
     : catalog(seed, "inmet-snapshot", false);
-  if (Number(await kv.get(retryKey)) > now) return fallback();
+  if (!refresh || Number(await kv.get(retryKey)) > now) return fallback();
 
   const groups = {};
   let phase;

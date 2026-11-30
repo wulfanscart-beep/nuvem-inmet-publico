@@ -64,10 +64,13 @@ Uma estação sem link para CSV público aparece em
 quando publicadas em lote oficial, continuam disponíveis pelo índice.
 [Estações do Portal Tempo](https://agenciasertao.com/tempo/estacoes/) · [Metodologia do Portal Tempo](https://agenciasertao.com/tempo/metodologia/)
 
-Cada lote interno lê até 72 CSVs, com 20 segundos entre consultas.
-Os 645 CSVs foram percorridos em nove lotes encadeados na mesma varredura
-em bancada. O lote seguinte começa quando o anterior termina e seu índice
-fica disponível.
+Cada lote interno lê até 48 CSVs, com 20 segundos entre consultas.
+O teto de 50 requisições externas por execução no Workers Free inclui
+o catálogo. Os 645 CSVs foram percorridos em 14 lotes encadeados na mesma
+varredura em bancada. O lote seguinte começa quando o anterior termina
+e seu índice fica disponível. Se o Cloudflare barrar uma requisição pelo
+teto da execução, a estação segue pendente para o próximo lote.
+[Limites do Cloudflare Workers](https://developers.cloudflare.com/workers/platform/limits/#subrequests)
 Cada arquivo pode completar até oito dias UTC. Para o dia UTC anterior,
 a fila dispensa CSV quando o lote oficial tem as 24 horas e os 17 campos
 ou quando o arquivo já foi lido nessa varredura. As lacunas podem ser

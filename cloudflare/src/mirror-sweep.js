@@ -1,13 +1,15 @@
+import { isSubrequestLimit } from "./mirror-queue.js";
 import { collectMirror } from "./mirror.js";
 
-const maximumBatches = 30;
+const maximumBatches = 40;
 const propagationDelay = 90_000;
 export const mirrorPauseKey = "collect/http/v1/pause/agenciasertao.com";
 export const mirrorSweepKey = id => "collect/mirror/v1/sweep/" + id;
 const storageOptions = { expirationTtl: 14 * 86400 };
 
 function mergeResult(previous, output, id, batch, slot) {
-  const currentAttempts = new Set(output.attempted ?? []);
+  const unsent = new Set(output.errors.filter(item => isSubrequestLimit(item.error)).map(item => item.station));
+  const currentAttempts = new Set((output.attempted ?? []).filter(code => !unsent.has(code)));
   const attempted = new Set([...(previous?.attempted ?? []), ...currentAttempts]);
   const successful = new Set([...(previous?.successful ?? []), ...(output.successful ?? [])]);
   const failures = new Map((previous?.errors ?? []).map(item => [item.station, item.error]));

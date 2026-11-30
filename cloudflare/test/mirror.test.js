@@ -207,7 +207,7 @@ test("acompanha todo o cadastro, dá vez a CSVs sem série recente e aproveita c
   assert.deepEqual(visited, []);
 });
 
-test("uma única varredura percorre 645 CSVs em nove lotes encadeados sem repetir estações", async () => {
+test("uma única varredura percorre 645 CSVs em 14 lotes, dentro do limite e sem repetir estações", async () => {
   const { kv } = setup();
   const stations = Array.from({ length: 645 }, (_, index) => {
     const code = "A" + String(index + 1).padStart(3, "0");
@@ -216,7 +216,9 @@ test("uma única varredura percorre 645 CSVs em nove lotes encadeados sem repeti
   });
   const visited = new Set();
   let catalogRequests = 0;
+  let batchRequests = 0;
   const origin = async (url, options) => {
+    batchRequests++;
     const file = new URL(url).searchParams.get("path");
     if (file === "catalogo.json") {
       catalogRequests++;
@@ -245,14 +247,16 @@ test("uma única varredura percorre 645 CSVs em nove lotes encadeados sem repeti
   const env = { INMET_DAYS: kv, INMET_COLLECTOR: collector };
   while (pending.length) {
     const stage = pending.shift();
+    batchRequests = 0;
     results.set(stage.id, await collectMirrorSweep({ instanceId: stage.id, payload: stage.params }, stages, env, origin));
+    assert.ok(batchRequests <= 49);
   }
   const result = [...results.values()].at(-1);
   assert.equal(result.status, "indexed");
   assert.equal(result.filesRead, 645);
   assert.equal(result.stationsVisited, 645);
-  assert.equal(result.batches, 9);
-  assert.deepEqual([...results.values()].map(batch => batch.stationFiles), [...Array(8).fill(72), 69]);
+  assert.equal(result.batches, 14);
+  assert.deepEqual([...results.values()].map(batch => batch.stationFiles), [...Array(13).fill(48), 21]);
   assert.ok([...results.values()].every(batch => batch.queue.csvAvailable === 645 && !batch.errors.length));
   assert.equal((await kv.get(mirrorSweepKey(roundId), "json")).status, "indexed");
   assert.equal(visited.size, 645);
@@ -297,19 +301,37 @@ test("a mesma varredura retoma os lotes após o Retry-After", async t => {
   assert.equal(result.errors.length, 0);
 });
 
-test("retoma o lote já publicado pela versão anterior dentro da mesma rodada", async () => {
+test("retoma a mesma rodada e prioriza requisições barradas pelo limite do Cloudflare", async () => {
   const { kv } = setup();
   const roundId = "inmet-varredura-" + today;
   const visits = [];
+  const limitError = "Too many subrequests by single Worker invocation. To configure this limit, refer to the docs.";
+  let atLimit = true;
   const origin = async url => {
     const file = new URL(url).searchParams.get("path");
     if (file === "catalogo.json") return catalog();
     const code = file.split("/").at(-1).slice(0, -4);
+    if (atLimit && code !== "A807") throw new Error(limitError);
     visits.push(code);
     return stationFile(code);
   };
   const first = await collectMirror(params, kv, step, origin);
+  assert.equal(first.status, "partial");
+  assert.equal(first.capacityDeferredStation, "A843");
+  assert.deepEqual(first.attempted, ["A807"]);
+  assert.deepEqual(first.errors, []);
+  const key = "collect/mirror/v1/progress";
+  const progress = await kv.get(key, "json");
+  assert.equal(progress.tasks.A843, undefined);
+  // Recreate the persisted output from the version that counted unsent requests.
+  const now = Date.parse(params.slot + ":00:00Z");
+  progress.cursor = "A843";
+  progress.tasks.A843 = { attemptedAt: now, retryAt: now + 5 * 3_600_000, error: limitError };
+  await kv.put(key, JSON.stringify(progress));
+  first.attempted.push("A843");
+  first.errors.push({ station: "A843", error: limitError });
   const previousId = roundId + "-lote-1";
+  atLimit = false;
   const env = { INMET_DAYS: kv, INMET_COLLECTOR: {
     async get(id) {
       assert.equal(id, previousId);
@@ -322,5 +344,7 @@ test("retoma o lote já publicado pela versão anterior dentro da mesma rodada",
   }, step, env, origin);
   assert.equal(result.status, "indexed");
   assert.equal(result.filesRead, 4);
+  assert.equal(result.stationsVisited, 4);
+  assert.deepEqual(result.errorsInRound, []);
   assert.deepEqual(visits, ["A807", "A843", "B806", "F501"]);
 });

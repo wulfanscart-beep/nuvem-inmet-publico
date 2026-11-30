@@ -1,7 +1,7 @@
 import { readStationArchiveCsv } from "./bdmep-archive.js";
 import { packPartition, partitions } from "./collect.js";
 import { normalizeInmetInputs } from "./inmet.js";
-import { planStationFiles, recordStationAttempt } from "./mirror-queue.js";
+import { isSubrequestLimit, planStationFiles, recordStationAttempt } from "./mirror-queue.js";
 import { getStationCatalog } from "./station-catalog.js";
 import { checkPackedDay, compressedStations, joinStations, mirrorKey, readPackedStation } from "./packed.js";
 import { fetchWithOriginPause } from "./wis2.js";
@@ -10,7 +10,8 @@ const endpoint = "https://agenciasertao.com/tempo/stations-api.php";
 const progressKey = "collect/mirror/v1/progress";
 const stationCode = /^[A-Z]\d{3}$/;
 const catalogVersion = 3;
-const csvBudget = 72;
+// Workers Free allows 50 external requests, including the catalog request.
+const csvBudget = 48;
 const catalogInterval = 5 * 3_600_000;
 const rollingDays = 8;
 const dayMs = 86_400_000;
@@ -217,6 +218,7 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
       pendingAtStart: plan.pending, planned: codes.length };
   }
   let paused = false;
+  let capacityDeferredStation;
   const attempted = [];
   const successful = [];
   const errors = [];
@@ -234,6 +236,10 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
         return { error: error.message, pause: /em pausa por HTTP/.test(error.message) };
       }
     });
+    if (queue && isSubrequestLimit(file.error)) {
+      capacityDeferredStation = code;
+      break;
+    }
     if (!file.pause || file.status !== undefined) attempted.push(code);
     if (!params.sample && (!file.pause || file.status === 403)) {
       tasks[code] = recordStationAttempt(tasks[code], file, focusDay, now);
@@ -261,7 +267,7 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
   if (!queue && errors.length && !stored.length && !successful.length) {
     throw new Error("Falha na rodada da Agência Sertão: " + errors[0].error);
   }
-  return { status: errors.length ? "partial" : "indexed", observedAt: snapshot.observedAt,
+  return { status: errors.length || capacityDeferredStation ? "partial" : "indexed", observedAt: snapshot.observedAt,
     catalogStations: known.length, snapshotHours: snapshot.rows.length, stationFiles: successful.length,
-    stored, errors, ...(queue && { queue, attempted, successful, paused }) };
+    stored, errors, ...(queue && { queue, attempted, successful, paused, capacityDeferredStation }) };
 }

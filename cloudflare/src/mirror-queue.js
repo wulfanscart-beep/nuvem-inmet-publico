@@ -5,6 +5,10 @@ const hourMs = 3_600_000;
 const dayMs = 24 * hourMs;
 const coverageBatch = 10;
 
+export function isSubrequestLimit(error) {
+  return typeof error === "string" && error.startsWith("Too many subrequests by single Worker invocation");
+}
+
 async function coveredByOfficial(kv, step, day, codes) {
   if (!codes.length) return new Set();
   let loads;
@@ -54,14 +58,17 @@ export async function planStationFiles(snapshot, tasks, cursor, day, now, budget
   let start = snapshot.codes.findIndex(code => code > cursor);
   if (start < 0) start = 0;
   const ordered = [...snapshot.codes.slice(start), ...snapshot.codes.slice(0, start)];
-  ordered.sort((left, right) => (tasks[left]?.attemptedAt ?? 0) - (tasks[right]?.attemptedAt ?? 0)
+  // An older version persisted the platform error before the request reached the origin.
+  const unsent = new Set(ordered.filter(code => isSubrequestLimit(tasks[code]?.error)));
+  ordered.sort((left, right) => Number(unsent.has(right)) - Number(unsent.has(left))
+    || (tasks[left]?.attemptedAt ?? 0) - (tasks[right]?.attemptedAt ?? 0)
     || Number(recent.has(right)) - Number(recent.has(left)));
 
   const settled = ordered.filter(code => tasks[code]?.day === day);
   const settledSet = new Set(settled);
   const eligible = ordered.filter(code => {
     if (settledSet.has(code)) return false;
-    return (tasks[code]?.retryAt ?? 0) <= now;
+    return unsent.has(code) || (tasks[code]?.retryAt ?? 0) <= now;
   });
   const official = await coveredByOfficial(kv, step, day, eligible);
   const pending = eligible.filter(code => !official.has(code));

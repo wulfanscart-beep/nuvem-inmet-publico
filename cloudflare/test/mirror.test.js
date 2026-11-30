@@ -108,7 +108,36 @@ test("limite do provedor interrompe a rodada e preserva a precisão recebida em 
   const result = await collectMirror(params, kv, step, limited);
   assert.equal(result.status, "partial");
   assert.equal(calls, 2);
+  assert.equal((await kv.get("collect/mirror/v1/progress", "json")).cursor, "");
   assert.equal((await (await read("A807", today)).json())[12].temperature_c, "16.40");
   await assert.rejects(collectMirror(params, kv, step, limited), /em pausa por HTTP 429/);
   assert.equal(calls, 2);
+});
+
+test("HTTP 403 pausa a origem e a rotação volta pelo próximo arquivo", async t => {
+  const { kv, read } = setup();
+  const progress = "collect/mirror/v1/progress";
+  let now = Date.parse(today + "T13:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  await collectMirror({ ...params, sample: ["A843"] }, kv, step, async url =>
+    new URL(url).searchParams.get("path") === "catalogo.json" ? catalog() : stationFile("A843"));
+  const files = [];
+  const upstream = async url => {
+    const path = new URL(url).searchParams.get("path");
+    if (path === "catalogo.json") return new Response(null, { status: 304 });
+    const code = path.split("/").at(-1).slice(0, -4);
+    files.push(code);
+    return code === "A807" ? new Response(null, { status: 403 }) : stationFile(code);
+  };
+  await assert.rejects(collectMirror(params, kv, step, upstream), /HTTP 403/);
+  assert.deepEqual(files, ["A807"]);
+  assert.equal((await kv.get(progress, "json")).cursor, "A807");
+  await assert.rejects(collectMirror(params, kv, step, upstream), /em pausa por HTTP 403/);
+  assert.deepEqual(files, ["A807"]);
+  now += 86_400_001;
+  const resumed = await collectMirror({ slot: "2026-11-28T13" }, kv, step, upstream);
+  assert.equal(resumed.stationFiles, 3);
+  assert.deepEqual(files, ["A807", "A843", "B806", "F501", "A807"]);
+  const rows = await (await read("B806", yesterday)).json();
+  assert.equal(rows[23].wind_gust_m_s, "8.70");
 });

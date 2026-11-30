@@ -70,9 +70,11 @@ anteriores quando a fonte omite um campo e guarda os dados em
 cabeçalho, entradas de 9 bytes por estação e um bloco gzip por estação.
 O estado no KV guarda o último código visitado e o ETag do catálogo.
 HTTP 304 reaproveita a lista. HTTP 401, 403 ou 429 pausa a origem e
-segue o prazo informado em `Retry-After`. As demais falhas aparecem no
-resultado da rodada. A cobertura depende das estações com série recente
-no espelho e aumenta à medida que os CSVs são lidos.
+segue o prazo informado em `Retry-After`. Se um CSV devolver HTTP 403,
+a rodada para e a próxima busca, após a pausa, começa pelo arquivo
+seguinte. O arquivo recusado fica para a próxima volta da rotação.
+HTTP 429 conserva o ponto de retomada. As demais falhas aparecem no
+resultado da rodada. A cobertura aumenta à medida que os CSVs são lidos.
 
 Em uma a cada cinco janelas, a recuperação tenta a rota nacional do próprio
 INMET para uma lacuna dos últimos 30 dias. A recuperação dá vez às datas

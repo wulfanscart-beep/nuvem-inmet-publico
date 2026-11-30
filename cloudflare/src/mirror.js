@@ -191,7 +191,7 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
         const response = await openFile(request, "csv/automaticas/" + code + ".csv", "text/csv");
         if (!response.ok) {
           await response.body?.cancel().catch(() => {});
-          return { error: "HTTP " + response.status, pause: [401, 403, 429].includes(response.status) };
+          return { error: "HTTP " + response.status, status: response.status, pause: [401, 403, 429].includes(response.status) };
         }
         return { days: readStationArchiveCsv(await readBytes(response, 64_000), code, days) };
       } catch (error) {
@@ -200,7 +200,11 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
     });
     if (file.error) {
       errors.push({ station: code, error: file.error });
-      if (file.pause) break;
+      if (file.pause) {
+        // Stop for the origin's cooldown and resume at the next file after a refusal.
+        if (!params.sample && file.status === 403) cursor = code;
+        break;
+      }
     } else {
       stationFiles++;
       for (const [day, rows] of file.days) for (const row of rows) addRow(byDay, day, row);

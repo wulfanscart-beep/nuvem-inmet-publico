@@ -216,7 +216,9 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
       officialCovered: plan.officialCovered, settled: plan.settled, deferred: plan.deferred,
       pendingAtStart: plan.pending, planned: codes.length };
   }
-  let stationFiles = 0;
+  let paused = false;
+  const attempted = [];
+  const successful = [];
   const errors = [];
   for (const [index, code] of codes.entries()) {
     if (index) await step.sleep("espaçar consulta " + code, "20 seconds");
@@ -232,15 +234,19 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
         return { error: error.message, pause: /em pausa por HTTP/.test(error.message) };
       }
     });
+    attempted.push(code);
     if (!params.sample && (!file.pause || file.status === 403)) {
       tasks[code] = recordStationAttempt(tasks[code], file, focusDay, now);
       cursor = code;
     }
     if (file.error) {
       errors.push({ station: code, error: file.error });
-      if (file.pause) break;
+      if (file.pause) {
+        paused = true;
+        break;
+      }
     } else {
-      stationFiles++;
+      successful.push(code);
       for (const [day, rows] of file.days) for (const row of rows) addRow(byDay, day, row);
     }
   }
@@ -252,10 +258,10 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
     codes: snapshot.codes, recent: snapshot.recent, catalogued: snapshot.catalogued,
     partnerCodes: snapshot.partnerCodes, etag: snapshot.etag, observedAt: snapshot.observedAt, cursor, tasks,
   })));
-  if (errors.length && !stored.length && !stationFiles) {
+  if (!queue && errors.length && !stored.length && !successful.length) {
     throw new Error("Falha na rodada da Agência Sertão: " + errors[0].error);
   }
   return { status: errors.length ? "partial" : "indexed", observedAt: snapshot.observedAt,
-    catalogStations: known.length, snapshotHours: snapshot.rows.length, stationFiles, stored, errors,
-    ...(queue && { queue }) };
+    catalogStations: known.length, snapshotHours: snapshot.rows.length, stationFiles: successful.length,
+    stored, errors, ...(queue && { queue, attempted, successful, paused }) };
 }

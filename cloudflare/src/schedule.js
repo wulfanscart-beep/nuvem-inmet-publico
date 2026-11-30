@@ -114,22 +114,26 @@ export async function scheduleMirrorCollection(scheduledTime, kv, collector) {
   const time = Math.round(scheduledTime / millisecondsPerHour) * millisecondsPerHour;
   if (time < firstCollection) return null;
   const slot = new Date(time).toISOString().slice(0, 13);
-  const id = "inmet-espelho-" + slot;
+  const day = slot.slice(0, 10);
+  const id = "inmet-varredura-" + day;
+  const mode = "mirror-sweep";
   const [pause, previous] = await Promise.all([kv.get(mirrorPauseKey, "json"), kv.get(mirrorDispatchKey, "json")]);
-  if (pause?.until > Date.now()) {
-    return { mode: "mirror", slot, status: "waiting_origin", httpStatus: pause.status, resumeAt: new Date(pause.until).toISOString() };
-  }
-  if (previous?.id && previous.id !== id) {
+  if (previous?.id === id) return { mode, slot, id, status: "already_scheduled" };
+  if (previous?.id) {
     const instance = await collector.get(previous.id);
     const { status } = await instance.status();
-    if (!["complete", "errored", "terminated"].includes(status)) {
-      return { mode: "mirror", slot, id: previous.id, status };
+    if (!["complete", "errored", "terminated", "unknown"].includes(status)) {
+      if (previous.day !== day) {
+        await kv.put(mirrorDispatchKey, JSON.stringify({ id: previous.id, day }), { expirationTtl: 2 * 86400 });
+      }
+      return { mode, slot, id: previous.id, status };
     }
   }
-  const result = await dispatchCollection(collector, id, { mode: "mirror", slot });
-  if (previous?.id !== id) {
-    await kv.put(mirrorDispatchKey, JSON.stringify({ id }), { expirationTtl: 2 * 86400 });
+  if (pause?.until > Date.now()) {
+    return { mode, slot, status: "waiting_origin", httpStatus: pause.status, resumeAt: new Date(pause.until).toISOString() };
   }
+  const result = await dispatchCollection(collector, id, { mode, slot });
+  await kv.put(mirrorDispatchKey, JSON.stringify({ id, day }), { expirationTtl: 2 * 86400 });
   return result;
 }
 

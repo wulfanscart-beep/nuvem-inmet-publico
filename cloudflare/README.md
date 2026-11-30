@@ -49,10 +49,10 @@ ele é a única fonte. Quando ele complementa outra fonte, aparece em
 
 ## Coleta e armazenamento
 
-O Cron dispara de hora em hora. Cada disparo pode seguir com o próximo
-lote da varredura diária do espelho. Um lote em andamento adia o próximo.
-A conferência WIS2 continua nas janelas de cinco horas corridas a partir
-de 25/11/2026 às 13h UTC. Identificadores por janela impedem duplicatas.
+O Cron verifica de hora em hora e abre uma varredura do espelho por dia.
+Cada varredura tem um identificador e encadeia os próprios lotes até
+percorrer a fila. Uma varredura em andamento adia a seguinte. A conferência
+WIS2 segue nas janelas de cinco horas a partir de 25/11/2026 às 13h UTC.
 O Worker consulta por HTTPS o catálogo do Portal Tempo da Agência Sertão,
 que republica observações do INMET. A fila acompanha as estações automáticas
 do catálogo nacional preservado e do espelho, incluindo os prefixos A, B
@@ -62,15 +62,17 @@ Uma estação sem link para CSV público aparece em
 quando publicadas em lote oficial, continuam disponíveis pelo índice.
 [Estações do Portal Tempo](https://agenciasertao.com/tempo/estacoes/) · [Metodologia do Portal Tempo](https://agenciasertao.com/tempo/metodologia/)
 
-Cada lote horário lê até 72 CSVs, com 20 segundos entre consultas.
-Um catálogo de 645 CSVs cabe em nove lotes quando a origem responde.
+Cada lote interno lê até 72 CSVs, com 20 segundos entre consultas.
+Os 645 CSVs foram percorridos em nove lotes encadeados na mesma varredura
+em bancada. O lote seguinte começa quando o anterior termina e seu índice
+fica disponível.
 Cada arquivo pode completar até oito dias UTC. Para o dia UTC anterior,
 a fila dispensa CSV quando o lote oficial tem as 24 horas e os 17 campos
 ou quando o arquivo já foi lido nessa varredura. As lacunas podem ser
 preenchidas com a próxima publicação da fonte, dentro da janela recente.
 O estado guarda a tentativa e as horas medidas por variável. As estações
 que aguardam há mais tempo têm precedência, com série recente como
-desempate. O catálogo é revalidado a cada cinco horas.
+desempate. Os lotes reaproveitam o catálogo da rodada.
 
 O Workflow valida o código, a data UTC e os 17 campos. Cada rodada
 consolida os resultados por dia em `observations/mirror/v1/AAAA-MM-DD.bin`.

@@ -163,8 +163,10 @@ try {
     const trigger = await direct.scheduled({ scheduledTime: new Date(slot + ":00:00Z"), cron: "0 * * * *" });
     assert.equal(trigger.outcome, "ok");
   }
-  const collected = await waitFor("inmet-espelho-" + slot, s => s.status === "complete", httpWorkflow);
-  assert.equal(collected.s.output.stationFiles, 1);
+  const sweepId = "inmet-varredura-" + mirrorDay;
+  const collected = await waitFor(sweepId, s => s.status === "complete", httpWorkflow);
+  assert.equal(collected.s.output.filesRead, 1);
+  assert.equal(collected.s.output.batches, 1);
   assert.deepEqual(mirrorRequests, ["catalogo.json", "csv/automaticas/A843.csv"]);
   const result = await direct.fetch("http://consulta.test/v1/observations?station=A843&date=" + tableDay + "&fields=all");
   assert.equal(result.status, 200);
@@ -181,9 +183,9 @@ try {
   const nextSlot = mirrorDay + "T11";
   const resumed = await direct.scheduled({ scheduledTime: new Date(nextSlot + ":00:00Z"), cron: "0 * * * *" });
   assert.equal(resumed.outcome, "ok");
-  const followUp = await waitFor("inmet-espelho-" + nextSlot, s => s.status === "complete", httpWorkflow);
-  assert.equal(followUp.s.output.queue.settled, 1);
-  assert.equal(followUp.s.output.stationFiles, 0);
+  const followUp = await waitFor(sweepId, s => s.status === "complete", httpWorkflow);
+  assert.equal(followUp.s.output.filesRead, 1);
+  assert.equal(followUp.s.output.batches, 1);
   assert.deepEqual(mirrorRequests, ["catalogo.json", "csv/automaticas/A843.csv"]);
   // Seed only the catalogue and the previous checkpoint; the cron must index both missing stations.
   const previous = {

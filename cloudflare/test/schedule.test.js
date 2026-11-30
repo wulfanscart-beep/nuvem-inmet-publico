@@ -45,7 +45,7 @@ function setup() {
   return { kv, collector, entries, jobs, run: time => scheduleCollection(time, kv, collector) };
 }
 
-test("o espelho agenda por hora, evita sobreposição e reutiliza o identificador", async () => {
+test("o Cron inicia uma varredura por dia e aguarda a anterior quando atravessa a data", async () => {
   const { kv, collector, jobs } = setup();
   const first = await scheduleMirrorCollection(morning, kv, collector);
   assert.equal(first.status, "scheduled");
@@ -55,11 +55,14 @@ test("o espelho agenda por hora, evita sobreposição e reutiliza o identificado
     assert.equal(id, first.id);
     return { status: async () => ({ status: previous }) };
   };
-  assert.equal((await scheduleMirrorCollection(morning + hour, kv, collector)).status, "waiting");
+  assert.equal(first.id, "inmet-varredura-2026-11-26");
+  assert.equal((await scheduleMirrorCollection(morning + hour, kv, collector)).status, "already_scheduled");
+  assert.equal((await scheduleMirrorCollection(morning + 24 * hour, kv, collector)).status, "waiting");
   assert.equal(jobs.length, 1);
   previous = "complete";
-  assert.equal((await scheduleMirrorCollection(morning + hour, kv, collector)).status, "scheduled");
-  assert.deepEqual(jobs.map(job => job.params.slot), ["2026-11-26T09", "2026-11-26T10"]);
+  assert.equal((await scheduleMirrorCollection(morning + 24 * hour, kv, collector)).status, "scheduled");
+  assert.deepEqual(jobs.map(job => job.id), ["inmet-varredura-2026-11-26", "inmet-varredura-2026-11-27"]);
+  assert.ok(jobs.every(job => job.params.mode === "mirror-sweep"));
 });
 
 test("a janela horária do espelho aguarda o prazo da origem sem criar instância", async t => {

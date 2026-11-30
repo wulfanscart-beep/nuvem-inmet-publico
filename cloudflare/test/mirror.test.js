@@ -5,6 +5,7 @@ import { fields } from "../src/fields.js";
 import { bdmepKey, packedKey } from "../src/packed.js";
 import { handleRequest } from "../src/http.js";
 import { collectMirror } from "../src/mirror.js";
+import { collectMirrorSweep } from "../src/mirror-sweep.js";
 
 const today = "2026-11-27";
 const yesterday = "2026-11-26";
@@ -112,7 +113,9 @@ test("limite do provedor interrompe a rodada e preserva a precisão recebida em 
   assert.equal(calls, 2);
   assert.equal((await kv.get("collect/mirror/v1/progress", "json")).cursor, "");
   assert.equal((await (await read("A807", today)).json())[12].temperature_c, "16.40");
-  await assert.rejects(collectMirror(params, kv, step, limited), /em pausa por HTTP 429/);
+  const paused = await collectMirror(params, kv, step, limited);
+  assert.equal(paused.paused, true);
+  assert.match(paused.errors[0].error, /em pausa por HTTP 429/);
   assert.equal(calls, 2);
 });
 
@@ -131,10 +134,14 @@ test("HTTP 403 pausa a origem e a rotação volta pelo próximo arquivo", async 
     files.push(code);
     return code === "A807" ? new Response(null, { status: 403 }) : stationFile(code);
   };
-  await assert.rejects(collectMirror(params, kv, step, upstream), /HTTP 403/);
+  const refused = await collectMirror(params, kv, step, upstream);
+  assert.equal(refused.paused, true);
+  assert.deepEqual(refused.errors, [{ station: "A807", error: "HTTP 403" }]);
   assert.deepEqual(files, ["A807"]);
   assert.equal((await kv.get(progress, "json")).cursor, "A807");
-  await assert.rejects(collectMirror(params, kv, step, upstream), /em pausa por HTTP 403/);
+  const paused = await collectMirror(params, kv, step, upstream);
+  assert.equal(paused.paused, true);
+  assert.match(paused.errors[0].error, /em pausa por HTTP 403/);
   assert.deepEqual(files, ["A807"]);
   now += 86_400_001;
   const resumed = await collectMirror({ slot: "2026-11-28T13" }, kv, step, upstream);
@@ -200,7 +207,7 @@ test("acompanha todo o cadastro, dá vez a CSVs sem série recente e aproveita c
   assert.deepEqual(visited, []);
 });
 
-test("a varredura diária percorre 645 CSVs em nove lotes horários sem repetir estações", async () => {
+test("uma única varredura percorre 645 CSVs em nove lotes encadeados sem repetir estações", async () => {
   const { kv } = setup();
   const stations = Array.from({ length: 645 }, (_, index) => {
     const code = "A" + String(index + 1).padStart(3, "0");
@@ -222,16 +229,69 @@ test("a varredura diária percorre 645 CSVs em nove lotes horários sem repetir 
     visited.add(code);
     return stationFile(code);
   };
-  for (let hour = 0; hour < 9; hour++) {
-    const result = await collectMirror({ slot: today + "T" + String(hour).padStart(2, "0") }, kv, step, origin);
-    assert.equal(result.stationFiles, hour < 8 ? 72 : 69);
-    assert.equal(result.queue.csvAvailable, 645);
-    assert.equal(result.errors.length, 0);
-  }
+  const batches = new Map();
+  const collector = {
+    async createBatch({ instances: [batch] }) {
+      assert.ok(!batches.has(batch.id));
+      assert.equal(batch.params.slot, params.slot);
+      const output = await collectMirror(batch.params, kv, step, origin);
+      batches.set(batch.id, output);
+      return { errors: [] };
+    },
+    async get(id) {
+      return { status: async () => ({ status: "complete", output: batches.get(id) }) };
+    },
+  };
+  const result = await collectMirrorSweep({ instanceId: "inmet-varredura-" + today, payload: params },
+    step, { INMET_DAYS: kv, INMET_COLLECTOR: collector });
+  assert.equal(result.status, "indexed");
+  assert.equal(result.filesRead, 645);
+  assert.equal(result.stationsVisited, 645);
+  assert.equal(result.batches, 9);
+  assert.deepEqual([...batches.values()].map(batch => batch.stationFiles), [...Array(8).fill(72), 69]);
+  assert.ok([...batches.values()].every(batch => batch.queue.csvAvailable === 645 && !batch.errors.length));
   assert.equal(visited.size, 645);
-  assert.equal(catalogRequests, 2);
-  const done = await collectMirror({ slot: today + "T09" }, kv, step, origin);
-  assert.equal(done.queue.settled, 645);
-  assert.equal(done.stationFiles, 0);
-  assert.equal(catalogRequests, 2);
+  assert.equal(catalogRequests, 1);
+});
+
+test("a mesma varredura retoma os lotes após o Retry-After", async t => {
+  const { kv } = setup();
+  let now = Date.parse(today + "T13:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  let rateLimit = true;
+  const waits = [];
+  const visited = [];
+  const origin = async url => {
+    const file = new URL(url).searchParams.get("path");
+    if (file === "catalogo.json") return catalog();
+    const code = file.split("/").at(-1).slice(0, -4);
+    visited.push(code);
+    if (rateLimit) {
+      rateLimit = false;
+      return new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+    }
+    return stationFile(code);
+  };
+  const batches = new Map();
+  const collector = {
+    async createBatch({ instances: [batch] }) {
+      batches.set(batch.id, await collectMirror(batch.params, kv, step, origin));
+      return { errors: [] };
+    },
+    async get(id) {
+      return { status: async () => ({ status: "complete", output: batches.get(id) }) };
+    },
+  };
+  const scheduler = { ...step, async sleepUntil(name, until) {
+    waits.push([name, until.getTime()-now]);
+    now = until.getTime();
+  } };
+  const result = await collectMirrorSweep({ instanceId: "inmet-varredura-" + today, payload: params },
+    scheduler, { INMET_DAYS: kv, INMET_COLLECTOR: collector });
+  assert.equal(result.status, "indexed");
+  assert.deepEqual(waits, [["aguardar pausa da origem 2", 60_000]]);
+  assert.deepEqual(visited, ["A807", "A807", "A843", "B806", "F501"]);
+  assert.equal(result.batches, 2);
+  assert.equal(result.filesRead, 4);
+  assert.equal(result.errors.length, 0);
 });

@@ -10,8 +10,8 @@ const endpoint = "https://agenciasertao.com/tempo/stations-api.php";
 const progressKey = "collect/mirror/v1/progress";
 const stationCode = /^[A-Z]\d{3}$/;
 const catalogVersion = 3;
-// Workers Free allows 50 external requests, including the catalog request.
-const csvBudget = 48;
+// Leave room within the 50 subrequests for the catalog and workflow handoff.
+const csvBudget = 44;
 const catalogInterval = 5 * 3_600_000;
 const rollingDays = 8;
 const dayMs = 86_400_000;

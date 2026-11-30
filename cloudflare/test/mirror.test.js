@@ -10,6 +10,7 @@ import { collectMirrorSweep, mirrorSweepKey } from "../src/mirror-sweep.js";
 const today = "2026-11-27";
 const yesterday = "2026-11-26";
 const params = { slot: today + "T13" };
+const limitError = "Too many subrequests by single Worker invocation. To configure this limit, refer to the docs.";
 const step = { do: (_name, ...args) => args.at(-1)(), sleep: async () => {} };
 
 function setup() {
@@ -207,7 +208,7 @@ test("acompanha todo o cadastro, dá vez a CSVs sem série recente e aproveita c
   assert.deepEqual(visited, []);
 });
 
-test("uma única varredura percorre 645 CSVs em 14 lotes, dentro do limite e sem repetir estações", async () => {
+test("uma única varredura percorre 645 CSVs em 15 lotes, dentro do limite e sem repetir estações", async () => {
   const { kv } = setup();
   const stations = Array.from({ length: 645 }, (_, index) => {
     const code = "A" + String(index + 1).padStart(3, "0");
@@ -249,14 +250,14 @@ test("uma única varredura percorre 645 CSVs em 14 lotes, dentro do limite e sem
     const stage = pending.shift();
     batchRequests = 0;
     results.set(stage.id, await collectMirrorSweep({ instanceId: stage.id, payload: stage.params }, stages, env, origin));
-    assert.ok(batchRequests <= 49);
+    assert.ok(batchRequests <= 45);
   }
   const result = [...results.values()].at(-1);
   assert.equal(result.status, "indexed");
   assert.equal(result.filesRead, 645);
   assert.equal(result.stationsVisited, 645);
-  assert.equal(result.batches, 14);
-  assert.deepEqual([...results.values()].map(batch => batch.stationFiles), [...Array(13).fill(48), 21]);
+  assert.equal(result.batches, 15);
+  assert.deepEqual([...results.values()].map(batch => batch.stationFiles), [...Array(14).fill(44), 29]);
   assert.ok([...results.values()].every(batch => batch.queue.csvAvailable === 645 && !batch.errors.length));
   assert.equal((await kv.get(mirrorSweepKey(roundId), "json")).status, "indexed");
   assert.equal(visited.size, 645);
@@ -305,7 +306,6 @@ test("retoma a mesma rodada e prioriza requisições barradas pelo limite do Clo
   const { kv } = setup();
   const roundId = "inmet-varredura-" + today;
   const visits = [];
-  const limitError = "Too many subrequests by single Worker invocation. To configure this limit, refer to the docs.";
   let atLimit = true;
   const origin = async url => {
     const file = new URL(url).searchParams.get("path");
@@ -347,4 +347,24 @@ test("retoma a mesma rodada e prioriza requisições barradas pelo limite do Clo
   assert.equal(result.stationsVisited, 4);
   assert.deepEqual(result.errorsInRound, []);
   assert.deepEqual(visits, ["A807", "A843", "B806", "F501"]);
+});
+
+test("conserva a próxima etapa se o Cloudflare barrar o encaminhamento", async () => {
+  const { kv } = setup();
+  const roundId = "inmet-varredura-" + today;
+  const env = { INMET_DAYS: kv, INMET_COLLECTOR: {
+    async createBatch() { throw new Error(limitError); },
+  } };
+  const result = await collectMirrorSweep({ instanceId: roundId, payload: params }, step, env, async url => {
+    const file = new URL(url).searchParams.get("path");
+    if (file === "catalogo.json") return catalog();
+    if (file.endsWith("/A807.csv")) return stationFile("A807");
+    throw new Error(limitError);
+  });
+
+  assert.equal(result.filesRead, 1);
+  assert.equal(result.handoffError, limitError);
+  const checkpoint = await kv.get(mirrorSweepKey(roundId), "json");
+  assert.equal(checkpoint.next.id, roundId + "-lote-2");
+  assert.equal(checkpoint.status, "in_progress");
 });

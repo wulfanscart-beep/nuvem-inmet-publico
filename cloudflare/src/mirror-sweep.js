@@ -68,14 +68,21 @@ export async function collectMirrorSweep(event, step, env, fetcher = fetch) {
   if (pauseUntil) run.resumeAt = new Date(pauseUntil).toISOString();
   if (catalogError) run.catalogError = catalogError;
   await step.do("publicar progresso da rodada", () => kv.put(key, JSON.stringify(run), storageOptions));
+  let handoffError;
   if (run.next && !pauseUntil) {
-    await step.do("entregar lote seguinte", async () => {
-      const { errors } = await collector.createBatch({ instances: [run.next] });
-      const problem = errors.find(error => error.code !== 10405);
-      if (problem) throw new Error("Falha ao encadear lote do espelho: " + problem.code);
+    handoffError = await step.do("entregar lote seguinte", async () => {
+      try {
+        const { errors } = await collector.createBatch({ instances: [run.next] });
+        const problem = errors.find(error => error.code !== 10405);
+        if (problem) throw new Error("Falha ao encadear lote do espelho: " + problem.code);
+      } catch (error) {
+        if (!isSubrequestLimit(error.message)) throw error;
+        // The hourly scheduler can dispatch the saved continuation with a fresh budget.
+        return error.message;
+      }
     });
   }
   return { ...output, roundId, status: run.status, batches: run.batches, stationsVisited: run.stationsVisited,
     filesRead: run.filesRead, errorsInRound: run.errors, nextId: run.next?.id, resumeAt: run.resumeAt,
-    roundProgress: run };
+    roundProgress: run, ...(handoffError && { handoffError }) };
 }

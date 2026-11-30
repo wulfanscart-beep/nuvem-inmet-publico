@@ -51,7 +51,9 @@ ele é a única fonte. Quando ele complementa outra fonte, aparece em
 
 O Cron verifica de hora em hora e abre uma varredura do espelho por dia.
 Cada varredura tem um identificador e encadeia os próprios lotes até
-percorrer a fila. Uma varredura em andamento adia a seguinte. A conferência
+percorrer a fila. Cada lote entrega o controle ao próximo e libera sua
+execução. O progresso acumulado fica no KV em `collect/mirror/v1/sweep/`.
+Uma varredura em andamento adia a seguinte. A conferência
 WIS2 segue nas janelas de cinco horas a partir de 25/11/2026 às 13h UTC.
 O Worker consulta por HTTPS o catálogo do Portal Tempo da Agência Sertão,
 que republica observações do INMET. A fila acompanha as estações automáticas
@@ -79,8 +81,9 @@ consolida os resultados por dia em `observations/mirror/v1/AAAA-MM-DD.bin`.
 O índice NIM2 usa um bloco gzip por estação. Valores ausentes no CSV
 preservam as medições existentes. O ETag permite reaproveitar o catálogo
 em HTTP 304. HTTP 404 adia apenas a estação por pelo menos 24 horas.
-HTTP 401, 403 ou 429 pausa a origem conforme `Retry-After`. O Cron
-aguarda a pausa compartilhada antes de criar outro lote. Se um CSV
+HTTP 401, 403 ou 429 pausa a origem conforme `Retry-After`. Durante a
+pausa, a rodada guarda o próximo lote. O Cron retoma a mesma rodada após
+o prazo compartilhado. Se um CSV
 devolver HTTP 403, ele fica atrás das estações que aguardam há mais tempo
 quando a origem voltar. A saída registra os arquivos lidos,
 as pendências, as estações já cobertas e os erros.

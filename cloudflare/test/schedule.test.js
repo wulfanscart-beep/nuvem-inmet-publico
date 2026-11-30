@@ -76,6 +76,22 @@ test("a janela horária do espelho aguarda o prazo da origem sem criar instânci
   assert.equal(jobs.length, 0);
 });
 
+test("o Cron reenfileira o próximo lote da mesma rodada após a pausa", async t => {
+  const { kv, entries, collector, jobs } = setup();
+  const roundId = "inmet-varredura-2026-11-25";
+  const next = { id: roundId + "-lote-2",
+    params: { mode: "mirror-sweep", slot: "2026-11-25T13", roundId, batch: 2 } };
+  t.mock.method(Date, "now", () => morning);
+  entries.set("collect/mirror/v1/dispatch", { id: roundId, day: "2026-11-25" });
+  entries.set("collect/mirror/v1/sweep/" + roundId, { next });
+  entries.set("collect/http/v1/pause/agenciasertao.com", { until: morning + hour, status: 429 });
+  assert.equal((await scheduleMirrorCollection(morning, kv, collector)).status, "waiting_origin");
+  assert.equal(jobs.length, 0);
+  entries.delete("collect/http/v1/pause/agenciasertao.com");
+  assert.equal((await scheduleMirrorCollection(morning + hour, kv, collector)).status, "scheduled");
+  assert.deepEqual(jobs, [next]);
+});
+
 test("a recuperação pela origem oficial tem cadência própria e prioriza falhas sem lote definitivo", async () => {
   const { kv, collector, entries, jobs } = setup();
   entries.set(bdmepKey("2026-11-24"), { provisional: false });

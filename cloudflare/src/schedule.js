@@ -1,4 +1,5 @@
 import { previousUtcDay } from "./index.js";
+import { mirrorPauseKey, mirrorSweepKey } from "./mirror-sweep.js";
 import { bdmepPrefix, packedPrefix, stagedBdmepKey } from "./packed.js";
 
 export const mailboxState = "bdmep/v1/pending";
@@ -108,7 +109,6 @@ export async function scheduleDirectCollection(scheduledTime, kv, collector) {
 }
 
 const mirrorDispatchKey = "collect/mirror/v1/dispatch";
-const mirrorPauseKey = "collect/http/v1/pause/agenciasertao.com";
 
 export async function scheduleMirrorCollection(scheduledTime, kv, collector) {
   const time = Math.round(scheduledTime / millisecondsPerHour) * millisecondsPerHour;
@@ -118,8 +118,25 @@ export async function scheduleMirrorCollection(scheduledTime, kv, collector) {
   const id = "inmet-varredura-" + day;
   const mode = "mirror-sweep";
   const [pause, previous] = await Promise.all([kv.get(mirrorPauseKey, "json"), kv.get(mirrorDispatchKey, "json")]);
+  const active = previous?.id ? await kv.get(mirrorSweepKey(previous.id), "json") : null;
+  if (active?.next) {
+    if (previous.day !== day) {
+      await kv.put(mirrorDispatchKey, JSON.stringify({ id: previous.id, day }), { expirationTtl: 2 * 86400 });
+    }
+    if (pause?.until > Date.now()) {
+      return { mode, slot, id: previous.id, status: "waiting_origin", httpStatus: pause.status,
+        resumeAt: new Date(pause.until).toISOString() };
+    }
+    const result = await dispatchCollection(collector, active.next.id, active.next.params);
+    if (result.status === "already_scheduled") {
+      const instance = await collector.get(active.next.id);
+      const { status, error } = await instance.status();
+      return { ...result, status, ...(error && { error: error.message }) };
+    }
+    return result;
+  }
   if (previous?.id === id) return { mode, slot, id, status: "already_scheduled" };
-  if (previous?.id) {
+  if (previous?.id && !active) {
     const instance = await collector.get(previous.id);
     const { status } = await instance.status();
     if (!["complete", "errored", "terminated", "unknown"].includes(status)) {

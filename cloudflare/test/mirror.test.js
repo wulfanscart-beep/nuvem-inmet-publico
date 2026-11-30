@@ -5,7 +5,7 @@ import { fields } from "../src/fields.js";
 import { bdmepKey, packedKey } from "../src/packed.js";
 import { handleRequest } from "../src/http.js";
 import { collectMirror } from "../src/mirror.js";
-import { collectMirrorSweep } from "../src/mirror-sweep.js";
+import { collectMirrorSweep, mirrorSweepKey } from "../src/mirror-sweep.js";
 
 const today = "2026-11-27";
 const yesterday = "2026-11-26";
@@ -229,27 +229,32 @@ test("uma única varredura percorre 645 CSVs em nove lotes encadeados sem repeti
     visited.add(code);
     return stationFile(code);
   };
-  const batches = new Map();
+  const roundId = "inmet-varredura-" + today;
+  const pending = [{ id: roundId, params }];
+  const results = new Map();
   const collector = {
     async createBatch({ instances: [batch] }) {
-      assert.ok(!batches.has(batch.id));
+      assert.ok(!results.has(batch.id));
       assert.equal(batch.params.slot, params.slot);
-      const output = await collectMirror(batch.params, kv, step, origin);
-      batches.set(batch.id, output);
+      assert.equal(batch.params.roundId, roundId);
+      pending.push(batch);
       return { errors: [] };
     },
-    async get(id) {
-      return { status: async () => ({ status: "complete", output: batches.get(id) }) };
-    },
   };
-  const result = await collectMirrorSweep({ instanceId: "inmet-varredura-" + today, payload: params },
-    step, { INMET_DAYS: kv, INMET_COLLECTOR: collector });
+  const stages = { ...step, sleepUntil: async () => {} };
+  const env = { INMET_DAYS: kv, INMET_COLLECTOR: collector };
+  while (pending.length) {
+    const stage = pending.shift();
+    results.set(stage.id, await collectMirrorSweep({ instanceId: stage.id, payload: stage.params }, stages, env, origin));
+  }
+  const result = [...results.values()].at(-1);
   assert.equal(result.status, "indexed");
   assert.equal(result.filesRead, 645);
   assert.equal(result.stationsVisited, 645);
   assert.equal(result.batches, 9);
-  assert.deepEqual([...batches.values()].map(batch => batch.stationFiles), [...Array(8).fill(72), 69]);
-  assert.ok([...batches.values()].every(batch => batch.queue.csvAvailable === 645 && !batch.errors.length));
+  assert.deepEqual([...results.values()].map(batch => batch.stationFiles), [...Array(8).fill(72), 69]);
+  assert.ok([...results.values()].every(batch => batch.queue.csvAvailable === 645 && !batch.errors.length));
+  assert.equal((await kv.get(mirrorSweepKey(roundId), "json")).status, "indexed");
   assert.equal(visited.size, 645);
   assert.equal(catalogRequests, 1);
 });
@@ -259,7 +264,6 @@ test("a mesma varredura retoma os lotes após o Retry-After", async t => {
   let now = Date.parse(today + "T13:00:00Z");
   t.mock.method(Date, "now", () => now);
   let rateLimit = true;
-  const waits = [];
   const visited = [];
   const origin = async url => {
     const file = new URL(url).searchParams.get("path");
@@ -272,26 +276,51 @@ test("a mesma varredura retoma os lotes após o Retry-After", async t => {
     }
     return stationFile(code);
   };
-  const batches = new Map();
-  const collector = {
-    async createBatch({ instances: [batch] }) {
-      batches.set(batch.id, await collectMirror(batch.params, kv, step, origin));
-      return { errors: [] };
-    },
-    async get(id) {
-      return { status: async () => ({ status: "complete", output: batches.get(id) }) };
-    },
-  };
-  const scheduler = { ...step, async sleepUntil(name, until) {
-    waits.push([name, until.getTime()-now]);
-    now = until.getTime();
+  const roundId = "inmet-varredura-" + today;
+  const env = { INMET_DAYS: kv, INMET_COLLECTOR: {
+    async createBatch() { assert.fail("o lote não deve criar outro durante a pausa"); },
   } };
-  const result = await collectMirrorSweep({ instanceId: "inmet-varredura-" + today, payload: params },
-    scheduler, { INMET_DAYS: kv, INMET_COLLECTOR: collector });
+  const scheduler = { ...step, async sleepUntil(_name, until) { now = Math.max(now, until.getTime()); } };
+  const first = await collectMirrorSweep({ instanceId: roundId, payload: params }, scheduler, env, origin);
+  assert.equal(first.status, "waiting_origin");
+  assert.equal(first.resumeAt, new Date(now + 60_000).toISOString());
+  assert.deepEqual(visited, ["A807"]);
+  const deferred = await kv.get(mirrorSweepKey(roundId), "json");
+  now += 60_001;
+  const result = await collectMirrorSweep({ instanceId: deferred.next.id, payload: deferred.next.params },
+    scheduler, env, origin);
   assert.equal(result.status, "indexed");
-  assert.deepEqual(waits, [["aguardar pausa da origem 2", 60_000]]);
+  assert.equal(result.roundId, roundId);
   assert.deepEqual(visited, ["A807", "A807", "A843", "B806", "F501"]);
   assert.equal(result.batches, 2);
   assert.equal(result.filesRead, 4);
   assert.equal(result.errors.length, 0);
+});
+
+test("retoma o lote já publicado pela versão anterior dentro da mesma rodada", async () => {
+  const { kv } = setup();
+  const roundId = "inmet-varredura-" + today;
+  const visits = [];
+  const origin = async url => {
+    const file = new URL(url).searchParams.get("path");
+    if (file === "catalogo.json") return catalog();
+    const code = file.split("/").at(-1).slice(0, -4);
+    visits.push(code);
+    return stationFile(code);
+  };
+  const first = await collectMirror(params, kv, step, origin);
+  const previousId = roundId + "-lote-1";
+  const env = { INMET_DAYS: kv, INMET_COLLECTOR: {
+    async get(id) {
+      assert.equal(id, previousId);
+      return { status: async () => ({ status: "complete", output: first }) };
+    },
+  } };
+  const result = await collectMirrorSweep({
+    instanceId: roundId + "-lote-2",
+    payload: { ...params, roundId, batch: 2, previousId },
+  }, step, env, origin);
+  assert.equal(result.status, "indexed");
+  assert.equal(result.filesRead, 4);
+  assert.deepEqual(visits, ["A807", "A843", "B806", "F501"]);
 });

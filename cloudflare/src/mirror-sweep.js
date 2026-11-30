@@ -1,76 +1,79 @@
-const batchLimit = 30;
-const checksPerBatch = 30;
-const terminal = new Set(["complete", "errored", "terminated"]);
-const originPauseKey = "collect/http/v1/pause/agenciasertao.com";
+import { collectMirror } from "./mirror.js";
 
-async function waitForBatch(id, collector, step) {
-  for (let check = 1; check <= checksPerBatch; check++) {
-    const state = await step.do("conferir " + id + " tentativa " + check, async () => {
-      const batch = await collector.get(id);
-      return batch.status();
-    });
-    if (terminal.has(state.status)) return state;
-    await step.sleep("aguardar " + id + " tentativa " + check, check <= 3 ? "2 seconds" : "2 minutes");
-  }
-  throw new Error("O lote do espelho permanece em execução: " + id);
+const maximumBatches = 30;
+const propagationDelay = 90_000;
+export const mirrorPauseKey = "collect/http/v1/pause/agenciasertao.com";
+export const mirrorSweepKey = id => "collect/mirror/v1/sweep/" + id;
+const storageOptions = { expirationTtl: 14 * 86400 };
+
+function mergeResult(previous, output, id, batch, slot) {
+  const currentAttempts = new Set(output.attempted ?? []);
+  const attempted = new Set([...(previous?.attempted ?? []), ...currentAttempts]);
+  const successful = new Set([...(previous?.successful ?? []), ...(output.successful ?? [])]);
+  const failures = new Map((previous?.errors ?? []).map(item => [item.station, item.error]));
+  for (const code of output.successful ?? []) failures.delete(code);
+  for (const item of output.errors) if (currentAttempts.has(item.station)) failures.set(item.station, item.error);
+  const queue = output.queue ?? previous?.queue;
+  return { id, slot, batches: batch, attempted: [...attempted], successful: [...successful],
+    stationsVisited: attempted.size, filesRead: successful.size,
+    queue, errors: [...failures].map(([station, error]) => ({ station, error })) };
 }
 
-export async function collectMirrorSweep(event, step, env) {
+export async function collectMirrorSweep(event, step, env, fetcher = fetch) {
   const { INMET_COLLECTOR: collector, INMET_DAYS: kv } = env;
-  const { slot } = event.payload;
-  const visited = new Set();
-  const indexed = new Set();
-  const failed = new Map();
-  let coverage;
-  for (let batch = 1; batch <= batchLimit; batch++) {
-    const pause = await step.do("conferir pausa da origem " + batch, async () => {
-      const state = await kv.get(originPauseKey, "json");
-      return state?.until > Date.now() ? state : null;
-    });
-    if (pause) {
-      await step.sleepUntil("aguardar pausa da origem " + batch, new Date(pause.until));
-    }
-    const id = event.instanceId + "-lote-" + batch;
-    await step.do("agendar " + id, async () => {
-      const { errors } = await collector.createBatch({ instances: [
-        { id, params: { mode: "mirror", slot } },
-      ] });
-      const error = errors.find(entry => entry.code !== 10405);
-      if (error) throw new Error("Falha ao agendar lote do espelho: " + error.code);
-    });
-    const state = await waitForBatch(id, collector, step);
-    const output = state.output;
-    if (state.status === "complete" && !output?.queue) throw new Error("Lote sem resultado de coleta: " + id);
-    if (output?.queue) {
-      coverage = output.queue;
-      for (const code of output.attempted) visited.add(code);
-      for (const code of output.successful) {
-        indexed.add(code);
-        failed.delete(code);
-      }
-      for (const item of output.errors) failed.set(item.station, item.error);
-      if (!output.paused && output.queue.pendingAtStart <= output.attempted.length) {
-        return { status: failed.size || coverage.deferred ? "partial" : "indexed", slot,
-          batches: batch, stationsVisited: visited.size, filesRead: indexed.size,
-          networkStations: coverage.totalStations, csvAvailable: coverage.csvAvailable,
-          checkedBeforeLastBatch: coverage.settled, officialCovered: coverage.officialCovered,
-          withoutCsv: coverage.withoutCsv, deferred: coverage.deferred,
-          errors: [...failed].map(([station, error]) => ({ station, error })) };
-      }
-    }
-    if (state.status !== "complete") {
-      const sourcePaused = await step.do("verificar origem após falha " + batch, async () => {
-        const source = await kv.get(originPauseKey, "json");
-        return source?.until > Date.now();
-      });
-      const message = state.error?.message ?? state.status;
-      if (!sourcePaused && !/em pausa por HTTP (401|403|429)|Catálogo da Agência Sertão retornou HTTP (401|403|429)/.test(message)) {
-        throw new Error("Lote " + id + ": " + message);
-      }
-    }
-    // A new instance can read KV from another location. Let the published index
-    // and station checkpoint become visible before starting the next one.
-    await step.sleep("propagar índice do lote " + batch, "90 seconds");
+  const { slot, roundId = event.instanceId, batch = 1, after, previousId } = event.payload;
+  if (!/^inmet-varredura-\d{4}-\d{2}-\d{2}$/.test(roundId) || !Number.isInteger(batch)
+      || batch < 1 || batch > maximumBatches || (after !== undefined && !Number.isFinite(after))) {
+    throw new Error("Parâmetros inválidos da rodada do espelho.");
   }
-  throw new Error("A varredura ficou com pendências após " + batchLimit + " lotes.");
+  if (after !== undefined) await step.sleepUntil("aguardar índice anterior", new Date(after));
+  const key = mirrorSweepKey(roundId);
+  const previous = await step.do("recuperar progresso da rodada", async () => {
+    const checkpoint = await kv.get(key, "json");
+    if (checkpoint || batch === 1) return checkpoint;
+    // A running round from the preceding version has its first result in Workflows.
+    const parentStage = batch === 2 ? roundId : roundId + "-lote-" + (batch - 1);
+    const prior = await collector.get(previousId ?? parentStage);
+    const status = await prior.status();
+    if (status.status !== "complete" || !status.output?.queue) {
+      throw new Error("O lote anterior da rodada ainda não publicou o índice.");
+    }
+    return status.output.roundProgress ?? mergeResult(null, status.output, roundId, batch - 1, slot);
+  });
+  let output;
+  let catalogError;
+  try {
+    output = await collectMirror({ slot }, kv, step, fetcher);
+  } catch (error) {
+    if (!/em pausa por HTTP (401|403|429)|Catálogo da Agência Sertão retornou HTTP (401|403|429)/.test(error.message)) throw error;
+    catalogError = error.message;
+    output = { paused: true, errors: [] };
+  }
+  const clock = await step.do("conferir prazo da origem", async () => ({
+    now: Date.now(), pause: await kv.get(mirrorPauseKey, "json"),
+  }));
+  const run = mergeResult(previous, output, roundId, batch, slot);
+  const more = output.paused || output.queue.pendingAtStart > output.attempted.length;
+  const pauseUntil = clock.pause?.until > clock.now ? clock.pause.until : null;
+  if (more && batch < maximumBatches) {
+    const index = batch + 1;
+    run.next = { id: roundId + "-lote-" + index,
+      params: { mode: "mirror-sweep", slot, roundId, batch: index, previousId: event.instanceId,
+        after: clock.now + propagationDelay } };
+  }
+  run.status = run.next ? pauseUntil ? "waiting_origin" : "in_progress"
+    : more || run.errors.length || run.queue?.deferred ? "partial" : "indexed";
+  if (pauseUntil) run.resumeAt = new Date(pauseUntil).toISOString();
+  if (catalogError) run.catalogError = catalogError;
+  await step.do("publicar progresso da rodada", () => kv.put(key, JSON.stringify(run), storageOptions));
+  if (run.next && !pauseUntil) {
+    await step.do("entregar lote seguinte", async () => {
+      const { errors } = await collector.createBatch({ instances: [run.next] });
+      const problem = errors.find(error => error.code !== 10405);
+      if (problem) throw new Error("Falha ao encadear lote do espelho: " + problem.code);
+    });
+  }
+  return { ...output, roundId, status: run.status, batches: run.batches, stationsVisited: run.stationsVisited,
+    filesRead: run.filesRead, errorsInRound: run.errors, nextId: run.next?.id, resumeAt: run.resumeAt,
+    roundProgress: run };
 }

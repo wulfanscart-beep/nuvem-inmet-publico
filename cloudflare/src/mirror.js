@@ -234,7 +234,7 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
         return { error: error.message, pause: /em pausa por HTTP/.test(error.message) };
       }
     });
-    attempted.push(code);
+    if (!file.pause || file.status !== undefined) attempted.push(code);
     if (!params.sample && (!file.pause || file.status === 403)) {
       tasks[code] = recordStationAttempt(tasks[code], file, focusDay, now);
       cursor = code;

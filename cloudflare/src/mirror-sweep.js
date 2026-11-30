@@ -28,7 +28,8 @@ export async function collectMirrorSweep(event, step, env, fetcher = fetch) {
       || batch < 1 || batch > maximumBatches || (after !== undefined && !Number.isFinite(after))) {
     throw new Error("Parâmetros inválidos da rodada do espelho.");
   }
-  if (after !== undefined) await step.sleepUntil("aguardar índice anterior", new Date(after));
+  const delay = (after ?? 0) - Date.now();
+  if (delay > 0) await step.sleep("aguardar índice anterior", delay);
   const key = mirrorSweepKey(roundId);
   const previous = await step.do("recuperar progresso da rodada", async () => {
     const checkpoint = await kv.get(key, "json");

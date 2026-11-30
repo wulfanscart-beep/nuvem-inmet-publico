@@ -340,7 +340,7 @@ test("retoma a mesma rodada e prioriza requisições barradas pelo limite do Clo
   } };
   const result = await collectMirrorSweep({
     instanceId: roundId + "-lote-2",
-    payload: { ...params, roundId, batch: 2, previousId },
+    payload: { ...params, roundId, batch: 2, previousId, after: Date.now() - 60_000 },
   }, step, env, origin);
   assert.equal(result.status, "indexed");
   assert.equal(result.filesRead, 4);

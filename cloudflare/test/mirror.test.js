@@ -182,8 +182,8 @@ test("acompanha todo o cadastro, dá vez a CSVs sem série recente e aproveita c
   assert.ok(first.queue.withoutCsv.includes(registryOnly));
   assert.ok(!first.queue.withoutCsv.includes(partner));
   assert.equal(first.queue.csvRecent, active.length);
-  assert.equal(first.queue.planned, 24);
-  assert.deepEqual(visited, [...active.slice(1, 23), ...quiet.slice(0, 2)]);
+  assert.equal(first.queue.planned, 32);
+  assert.deepEqual(visited, [...active.slice(1), ...quiet]);
   assert.deepEqual(first.errors, [{ station: "A002", error: "HTTP 404" }]);
   const state = await kv.get("collect/mirror/v1/progress", "json");
   assert.equal(state.tasks.A002.retryAt, Date.parse("2026-11-28T13:00:00Z"));
@@ -193,9 +193,45 @@ test("acompanha todo o cadastro, dá vez a CSVs sem série recente e aproveita c
   assert.equal(state.tasks.B806.hours, 0);
 
   visited.length = 0;
-  const second = await collectMirror({ slot: today + "T18" }, kv, step, origin);
-  assert.equal(second.queue.settled, 21);
-  assert.equal(second.queue.deferred, 3);
+  const second = await collectMirror({ slot: today + "T14" }, kv, step, origin);
+  assert.equal(second.queue.settled, 31);
+  assert.equal(second.queue.deferred, 1);
   assert.equal(second.queue.officialCovered, 1);
-  assert.deepEqual(visited, [...active.slice(23), "F502"]);
+  assert.deepEqual(visited, []);
+});
+
+test("a varredura diária percorre 645 CSVs em nove lotes horários sem repetir estações", async () => {
+  const { kv } = setup();
+  const stations = Array.from({ length: 645 }, (_, index) => {
+    const code = "A" + String(index + 1).padStart(3, "0");
+    return { code, entity: "INMET", type: "automaticas", csv_url: "csv/automaticas/" + code + ".csv",
+      periods: { "7d": { observations: index < 505 ? 24 : 0 } } };
+  });
+  const visited = new Set();
+  let catalogRequests = 0;
+  const origin = async (url, options) => {
+    const file = new URL(url).searchParams.get("path");
+    if (file === "catalogo.json") {
+      catalogRequests++;
+      return options.headers["If-None-Match"] ? new Response(null, { status: 304 })
+        : Response.json({ schema: "agencia-sertao/estacoes-inmet@1", generated_at: today + "T00:00:00Z",
+          count: stations.length, stations }, { headers: { ETag: '"nacional"' } });
+    }
+    const code = file.split("/").at(-1).slice(0, -4);
+    assert.ok(!visited.has(code), code + " foi consultada novamente no mesmo dia");
+    visited.add(code);
+    return stationFile(code);
+  };
+  for (let hour = 0; hour < 9; hour++) {
+    const result = await collectMirror({ slot: today + "T" + String(hour).padStart(2, "0") }, kv, step, origin);
+    assert.equal(result.stationFiles, hour < 8 ? 72 : 69);
+    assert.equal(result.queue.csvAvailable, 645);
+    assert.equal(result.errors.length, 0);
+  }
+  assert.equal(visited.size, 645);
+  assert.equal(catalogRequests, 2);
+  const done = await collectMirror({ slot: today + "T09" }, kv, step, origin);
+  assert.equal(done.queue.settled, 645);
+  assert.equal(done.stationFiles, 0);
+  assert.equal(catalogRequests, 2);
 });

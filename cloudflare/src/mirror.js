@@ -10,7 +10,8 @@ const endpoint = "https://agenciasertao.com/tempo/stations-api.php";
 const progressKey = "collect/mirror/v1/progress";
 const stationCode = /^[A-Z]\d{3}$/;
 const catalogVersion = 3;
-const csvBudget = 24;
+const csvBudget = 72;
+const catalogInterval = 5 * 3_600_000;
 const rollingDays = 8;
 const dayMs = 86_400_000;
 const oneAttempt = { retries: { limit: 0, delay: "1 second" } };
@@ -68,12 +69,16 @@ async function openFile(fetcher, path, accept, etag) {
   return fetcher(url.href, { headers, redirect: "manual", signal: AbortSignal.timeout(20_000) });
 }
 
+function catalogFromCache(prior) {
+  return { codes: prior.codes, recent: prior.recent, catalogued: prior.catalogued,
+    partnerCodes: prior.partnerCodes, etag: prior.etag, observedAt: prior.observedAt, rows: [] };
+}
+
 async function catalog(fetcher, prior, days) {
   const response = await openFile(fetcher, "catalogo.json", "application/json", prior?.etag);
   if (response.status === 304 && prior?.catalogued?.length) {
     await response.body?.cancel();
-    return { codes: prior.codes, recent: prior.recent, catalogued: prior.catalogued,
-      partnerCodes: prior.partnerCodes, etag: prior.etag, observedAt: prior.observedAt, rows: [] };
+    return catalogFromCache(prior);
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
@@ -180,7 +185,10 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
   const prior = await step.do("ler ponto de retomada do espelho", () => kv.get(progressKey, "json"));
   // Older lists omit stations without recent observations.
   const cached = prior?.catalogVersion === catalogVersion ? prior : null;
-  const snapshot = await step.do("receber catálogo da Agência Sertão", oneAttempt, () => catalog(request, cached, days));
+  const reuseCatalog = params.sample === undefined && cached?.catalogCheckedAt <= now
+    && now - cached.catalogCheckedAt < catalogInterval;
+  const snapshot = reuseCatalog ? catalogFromCache(cached)
+    : await step.do("receber catálogo da Agência Sertão", oneAttempt, () => catalog(request, cached, days));
   const byDay = new Map();
   for (const [day, row] of snapshot.rows) addRow(byDay, day, row, true);
 
@@ -211,7 +219,7 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
   let stationFiles = 0;
   const errors = [];
   for (const [index, code] of codes.entries()) {
-    if (index) await step.sleep("espaçar consulta " + code, "4 seconds");
+    if (index) await step.sleep("espaçar consulta " + code, "20 seconds");
     const file = await step.do("receber CSV público " + code, oneAttempt, async () => {
       try {
         const response = await openFile(request, "csv/automaticas/" + code + ".csv", "text/csv");
@@ -238,8 +246,10 @@ export async function collectMirror(params, kv, step, fetcher = fetch) {
   }
   const stored = [];
   for (const [day, rows] of byDay) stored.push(await storeDay(kv, step, day, rows));
+  const catalogCheckedAt = params.sample ? prior?.catalogCheckedAt : reuseCatalog ? cached.catalogCheckedAt : now;
   await step.do("guardar ponto de retomada do espelho", () => kv.put(progressKey, JSON.stringify({
-    catalogVersion, codes: snapshot.codes, recent: snapshot.recent, catalogued: snapshot.catalogued,
+    catalogVersion, catalogCheckedAt,
+    codes: snapshot.codes, recent: snapshot.recent, catalogued: snapshot.catalogued,
     partnerCodes: snapshot.partnerCodes, etag: snapshot.etag, observedAt: snapshot.observedAt, cursor, tasks,
   })));
   if (errors.length && !stored.length && !stationFiles) {

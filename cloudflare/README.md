@@ -49,9 +49,10 @@ ele é a única fonte. Quando ele complementa outra fonte, aparece em
 
 ## Coleta e armazenamento
 
-O Cron verifica janelas de cinco horas corridas contadas a partir de
-25/11/2026 às 13h UTC. Cada janela agenda uma coleta do espelho e uma
-conferência WIS2. Ambas usam identificadores por janela que impedem duplicatas.
+O Cron dispara de hora em hora. Cada disparo pode seguir com o próximo
+lote da varredura diária do espelho. Um lote em andamento adia o próximo.
+A conferência WIS2 continua nas janelas de cinco horas corridas a partir
+de 25/11/2026 às 13h UTC. Identificadores por janela impedem duplicatas.
 O Worker consulta por HTTPS o catálogo do Portal Tempo da Agência Sertão,
 que republica observações do INMET. A fila acompanha as estações automáticas
 do catálogo nacional preservado e do espelho, incluindo os prefixos A, B
@@ -61,24 +62,25 @@ Uma estação sem link para CSV público aparece em
 quando publicadas em lote oficial, continuam disponíveis pelo índice.
 [Estações do Portal Tempo](https://agenciasertao.com/tempo/estacoes/) · [Metodologia do Portal Tempo](https://agenciasertao.com/tempo/metodologia/)
 
-Um único Workflow lê até 24 CSVs por janela, com quatro segundos entre
-consultas. Cada arquivo pode completar até oito dias UTC. Para a data UTC
-anterior, a fila dispensa CSV quando o lote oficial já tem as 24 horas
-e os 17 campos ou quando o CSV já foi conferido com medição nas 24 horas.
-O estado guarda as horas medidas por variável no último CSV, o horário da tentativa e o
-prazo para voltar a consultar. As estações aguardando há mais tempo têm
-precedência. Duas vagas atendem estações sem série recente, com intervalo
-de sete dias enquanto continuarem nessa condição. Vagas livres das
-estações recentes também podem ser usadas para essas conferências.
+Cada lote horário lê até 72 CSVs, com 20 segundos entre consultas.
+Um catálogo de 645 CSVs cabe em nove lotes quando a origem responde.
+Cada arquivo pode completar até oito dias UTC. Para o dia UTC anterior,
+a fila dispensa CSV quando o lote oficial tem as 24 horas e os 17 campos
+ou quando o arquivo já foi lido nessa varredura. As lacunas podem ser
+preenchidas com a próxima publicação da fonte, dentro da janela recente.
+O estado guarda a tentativa e as horas medidas por variável. As estações
+que aguardam há mais tempo têm precedência, com série recente como
+desempate. O catálogo é revalidado a cada cinco horas.
 
 O Workflow valida o código, a data UTC e os 17 campos. Cada rodada
 consolida os resultados por dia em `observations/mirror/v1/AAAA-MM-DD.bin`.
 O índice NIM2 usa um bloco gzip por estação. Valores ausentes no CSV
 preservam as medições existentes. O ETag permite reaproveitar o catálogo
 em HTTP 304. HTTP 404 adia apenas a estação por pelo menos 24 horas.
-HTTP 401, 403 ou 429 pausa a origem conforme `Retry-After`.
-Se um CSV devolver HTTP 403, ele fica atrás das estações que aguardam há
-mais tempo quando a origem voltar. A saída registra os arquivos lidos,
+HTTP 401, 403 ou 429 pausa a origem conforme `Retry-After`. O Cron
+aguarda a pausa compartilhada antes de criar outro lote. Se um CSV
+devolver HTTP 403, ele fica atrás das estações que aguardam há mais tempo
+quando a origem voltar. A saída registra os arquivos lidos,
 as pendências, as estações já cobertas e os erros.
 
 Em uma a cada cinco janelas, a recuperação tenta a rota nacional do próprio

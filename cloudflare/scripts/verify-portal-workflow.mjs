@@ -178,6 +178,13 @@ try {
   const checkedRows = await verified.json();
   assert.equal(checkedRows[0].temperature_c, "19.4");
   assert.equal(checkedRows[23].wind_gust_m_s, "14.0");
+  const nextSlot = mirrorDay + "T11";
+  const resumed = await direct.scheduled({ scheduledTime: new Date(nextSlot + ":00:00Z"), cron: "0 * * * *" });
+  assert.equal(resumed.outcome, "ok");
+  const followUp = await waitFor("inmet-espelho-" + nextSlot, s => s.status === "complete", httpWorkflow);
+  assert.equal(followUp.s.output.queue.settled, 1);
+  assert.equal(followUp.s.output.stationFiles, 0);
+  assert.deepEqual(mirrorRequests, ["catalogo.json", "csv/automaticas/A843.csv"]);
   // Seed only the catalogue and the previous checkpoint; the cron must index both missing stations.
   const previous = {
     id: "tabelas-bancada-anterior", day: tableDay, status: "partial",

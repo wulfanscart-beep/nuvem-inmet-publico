@@ -8,7 +8,7 @@ export default {
 
   async scheduled(event, env) {
     const jobs = await Promise.allSettled([
-      scheduleMirrorCollection(event.scheduledTime, env.INMET_COLLECTOR),
+      scheduleMirrorCollection(event.scheduledTime, env.INMET_DAYS, env.INMET_COLLECTOR),
       scheduleDirectCollection(event.scheduledTime, env.INMET_DAYS, env.INMET_COLLECTOR),
       scheduleWis2Check(event.scheduledTime, env.INMET_COLLECTOR),
     ]);

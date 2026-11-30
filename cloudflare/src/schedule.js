@@ -107,10 +107,30 @@ export async function scheduleDirectCollection(scheduledTime, kv, collector) {
   return dispatchCollection(collector, "inmet-http-" + slot, { mode: "direct", day, slot });
 }
 
-export async function scheduleMirrorCollection(scheduledTime, collector) {
-  const slot = collectionSlot(scheduledTime);
-  if (!slot) return null;
-  return dispatchCollection(collector, "inmet-espelho-" + slot, { mode: "mirror", slot });
+const mirrorDispatchKey = "collect/mirror/v1/dispatch";
+const mirrorPauseKey = "collect/http/v1/pause/agenciasertao.com";
+
+export async function scheduleMirrorCollection(scheduledTime, kv, collector) {
+  const time = Math.round(scheduledTime / millisecondsPerHour) * millisecondsPerHour;
+  if (time < firstCollection) return null;
+  const slot = new Date(time).toISOString().slice(0, 13);
+  const id = "inmet-espelho-" + slot;
+  const [pause, previous] = await Promise.all([kv.get(mirrorPauseKey, "json"), kv.get(mirrorDispatchKey, "json")]);
+  if (pause?.until > Date.now()) {
+    return { mode: "mirror", slot, status: "waiting_origin", httpStatus: pause.status, resumeAt: new Date(pause.until).toISOString() };
+  }
+  if (previous?.id && previous.id !== id) {
+    const instance = await collector.get(previous.id);
+    const { status } = await instance.status();
+    if (!["complete", "errored", "terminated"].includes(status)) {
+      return { mode: "mirror", slot, id: previous.id, status };
+    }
+  }
+  const result = await dispatchCollection(collector, id, { mode: "mirror", slot });
+  if (previous?.id !== id) {
+    await kv.put(mirrorDispatchKey, JSON.stringify({ id }), { expirationTtl: 2 * 86400 });
+  }
+  return result;
 }
 
 export async function scheduleWis2Check(scheduledTime, collector) {

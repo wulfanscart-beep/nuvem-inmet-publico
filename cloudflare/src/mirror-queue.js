@@ -3,8 +3,6 @@ import { bdmepKey, checkPackedDay, compressedStations, packedKey, readPackedStat
 
 const hourMs = 3_600_000;
 const dayMs = 24 * hourMs;
-const quietInterval = 7 * dayMs;
-const quietSlots = 2;
 const coverageBatch = 10;
 
 async function coveredByOfficial(kv, step, day, codes) {
@@ -56,23 +54,18 @@ export async function planStationFiles(snapshot, tasks, cursor, day, now, budget
   let start = snapshot.codes.findIndex(code => code > cursor);
   if (start < 0) start = 0;
   const ordered = [...snapshot.codes.slice(start), ...snapshot.codes.slice(0, start)];
-  ordered.sort((left, right) => (tasks[left]?.attemptedAt ?? 0) - (tasks[right]?.attemptedAt ?? 0));
+  ordered.sort((left, right) => (tasks[left]?.attemptedAt ?? 0) - (tasks[right]?.attemptedAt ?? 0)
+    || Number(recent.has(right)) - Number(recent.has(left)));
 
-  const settled = ordered.filter(code => tasks[code]?.day === day && tasks[code].hours === 24);
+  const settled = ordered.filter(code => tasks[code]?.day === day);
   const settledSet = new Set(settled);
   const eligible = ordered.filter(code => {
     if (settledSet.has(code)) return false;
-    const task = tasks[code];
-    return (task?.retryAt ?? 0) <= now
-      && (recent.has(code) || !task || now - task.attemptedAt >= quietInterval);
+    return (tasks[code]?.retryAt ?? 0) <= now;
   });
   const official = await coveredByOfficial(kv, step, day, eligible);
   const pending = eligible.filter(code => !official.has(code));
-  const active = pending.filter(code => recent.has(code));
-  const quiet = pending.filter(code => !recent.has(code));
-  const quietCount = Math.min(quiet.length, budget, Math.max(quietSlots, budget - active.length));
-  const codes = [...active.slice(0, budget - quietCount), ...quiet.slice(0, quietCount)];
-  return { codes, settled: settled.length, officialCovered: official.size, pending: pending.length,
+  return { codes: pending.slice(0, budget), settled: settled.length, officialCovered: official.size, pending: pending.length,
     deferred: ordered.length - settled.length - eligible.length };
 }
 
@@ -83,6 +76,5 @@ export function recordStationAttempt(previous, file, day, now) {
   }
   const rows = file.days.find(([date]) => date === day)?.[1] ?? [];
   const hoursByField = fields.map((_, index) => rows.filter(row => row[index + 2] !== null).length);
-  return { attemptedAt: now, day, hours: rows.length, hoursByField,
-    retryAt: rows.length < 24 ? now + 10 * hourMs : 0 };
+  return { attemptedAt: now, day, hours: rows.length, hoursByField };
 }

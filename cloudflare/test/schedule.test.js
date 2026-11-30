@@ -45,13 +45,32 @@ function setup() {
   return { kv, collector, entries, jobs, run: time => scheduleCollection(time, kv, collector) };
 }
 
-test("o espelho agenda uma coleta HTTP por janela e reaproveita o mesmo identificador", async () => {
-  const { collector, jobs } = setup();
-  const first = await scheduleMirrorCollection(morning, collector);
+test("o espelho agenda por hora, evita sobreposição e reutiliza o identificador", async () => {
+  const { kv, collector, jobs } = setup();
+  const first = await scheduleMirrorCollection(morning, kv, collector);
   assert.equal(first.status, "scheduled");
-  assert.equal(await scheduleMirrorCollection(morning + hour, collector), null);
-  assert.equal((await scheduleMirrorCollection(morning + 8_000, collector)).status, "already_scheduled");
-  assert.deepEqual(jobs, [{ id: first.id, params: { mode: "mirror", slot: "2026-11-26T09" } }]);
+  assert.equal((await scheduleMirrorCollection(morning + 8_000, kv, collector)).status, "already_scheduled");
+  let previous = "waiting";
+  collector.get = async id => {
+    assert.equal(id, first.id);
+    return { status: async () => ({ status: previous }) };
+  };
+  assert.equal((await scheduleMirrorCollection(morning + hour, kv, collector)).status, "waiting");
+  assert.equal(jobs.length, 1);
+  previous = "complete";
+  assert.equal((await scheduleMirrorCollection(morning + hour, kv, collector)).status, "scheduled");
+  assert.deepEqual(jobs.map(job => job.params.slot), ["2026-11-26T09", "2026-11-26T10"]);
+});
+
+test("a janela horária do espelho aguarda o prazo da origem sem criar instância", async t => {
+  const { kv, entries, collector, jobs } = setup();
+  t.mock.method(Date, "now", () => morning);
+  entries.set("collect/http/v1/pause/agenciasertao.com", { until: morning + hour, status: 429 });
+  const paused = await scheduleMirrorCollection(morning, kv, collector);
+  assert.equal(paused.status, "waiting_origin");
+  assert.equal(paused.httpStatus, 429);
+  assert.equal(paused.resumeAt, "2026-11-26T10:00:00.000Z");
+  assert.equal(jobs.length, 0);
 });
 
 test("a recuperação pela origem oficial tem cadência própria e prioriza falhas sem lote definitivo", async () => {
